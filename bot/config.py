@@ -41,7 +41,8 @@ async def load_dialogs(force: bool = False) -> list[dict]:
         if d.is_group or d.is_channel:
             e = d.entity
             out.append({
-                "id": e.id,
+                # Dialog.id includes the peer type (-group, -100channel).
+                "id": d.id,
                 "title": (d.name or "?")[:40],
                 "username": getattr(e, "username", None),
             })
