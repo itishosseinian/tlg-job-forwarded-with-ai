@@ -1,11 +1,13 @@
 import asyncio
-from clients import user_client, bot_client
 from config import PHONE, BOT_TOKEN
-import bot
-import forwarder
 
 
 async def main() -> None:
+    # These imports construct Telethon clients, which need a running loop on 3.14+.
+    from clients import user_client, bot_client
+    import bot
+    import forwarder
+
     await user_client.start(phone=PHONE)
     await bot_client.start(bot_token=BOT_TOKEN)
 
