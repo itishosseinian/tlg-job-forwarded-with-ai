@@ -1,4 +1,5 @@
 import asyncio
+from typing import NamedTuple
 from telethon import events
 from telethon.tl.types import MessageMediaWebPage
 from openai import AsyncOpenAI
@@ -10,6 +11,39 @@ openai = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
 # Max concurrent OpenAI calls — prevents rate limit errors under message bursts
 _sem = asyncio.Semaphore(5)
+
+
+class _Route(NamedTuple):
+    key: str
+    prompt_id: str
+    prompt: str
+    receiver: str | int
+
+
+def _route(chat_id: int, username: str | None) -> _Route | None:
+    """Snapshot the rule and destination so pending work can detect edits."""
+    if not db.read("system").get("enabled", False):
+        return None
+    for key, cfg in db.read("chats").items():
+        if not cfg.get("enabled", True) or not _matches(key, chat_id, username):
+            continue
+        prompt_id = cfg["prompt_id"]
+        prompt = db.read("prompts").get(prompt_id, {}).get("text", "")
+        if not prompt:
+            return None
+        # Telethon treats numeric strings as phone numbers, integers as peer IDs.
+        receiver = cfg.get("receiver", "me")
+        if isinstance(receiver, str) and receiver.removeprefix("-").isdecimal():
+            receiver = int(receiver)
+        return _Route(key, prompt_id, prompt, receiver)
+    return None
+
+
+def _is_delivery(text: str) -> bool:
+    """Recognize our own output when a destination is also monitored."""
+    header, separator, _ = text.partition("\n\n")
+    return bool(separator and header.startswith("📌 From: ")
+                and "\n👤 Sender: " in header and "\n🔗 https://t.me/" in header)
 
 
 def _matches(key: str, chat_id: int, username: str | None) -> bool:
@@ -67,6 +101,10 @@ def register() -> None:
             print(f"[Forwarder error] {exc}")
 
     async def _handle(event) -> None:
+        # Keep classifying ordinary messages written by the account owner.
+        if event.out and _is_delivery(event.message.raw_text or ""):
+            return
+
         # ── global toggle ────────────────────────────────────────────────────
         if not db.read("system").get("enabled", False):
             return
@@ -76,17 +114,8 @@ def register() -> None:
         chat_id  = event.chat_id
         username = getattr(chat, "username", None)
 
-        chats       = db.read("chats")
-        matched_cfg = None
-
-        for key, cfg in chats.items():
-            if not cfg.get("enabled", True):
-                continue
-            if _matches(key, chat_id, username):
-                matched_cfg = cfg
-                break
-
-        if not matched_cfg:
+        route = _route(chat_id, username)
+        if not route:
             return
 
         # ── get message text ─────────────────────────────────────────────────
@@ -94,17 +123,13 @@ def register() -> None:
         if not text.strip():
             return
 
-        # ── load prompt ───────────────────────────────────────────────────────
-        prompts = db.read("prompts")
-        prompt_text = prompts.get(matched_cfg["prompt_id"], {}).get("text", "")
-
-        if not prompt_text:
-            return
-
         # ── classify ─────────────────────────────────────────────────────────
         try:
+            queued = _sem.locked()
             async with _sem:
-                relevant = await _classify(text, prompt_text, MODEL)
+                if queued and _route(chat_id, username) != route:
+                    return
+                relevant = await _classify(text, route.prompt, MODEL)
         except Exception as exc:
             print(f"[OpenAI error] {exc}")
             return
@@ -138,7 +163,7 @@ def register() -> None:
         )
 
         # ── deliver as ONE message: source header + the message text ──────────
-        receiver = matched_cfg.get("receiver", "me")
+        receiver = route.receiver
 
         # A link preview isn't real media — don't try to re-send it as a file.
         media = event.message.media
@@ -151,6 +176,9 @@ def register() -> None:
         body = text if len(text) <= room else text[:max(0, room - 1)] + "…"
         combined = f"{source_info}\n\n{body}"
 
+        # The owner may have changed the rule while we awaited OpenAI or Telegram.
+        if _route(chat_id, username) != route:
+            return
         try:
             if media:
                 await user_client.send_file(receiver, media, caption=combined)
@@ -159,6 +187,8 @@ def register() -> None:
         except Exception as exc:
             # Media re-send can fail on content-protected chats — text still gets through
             if media:
+                if _route(chat_id, username) != route:
+                    return
                 try:
                     await user_client.send_message(receiver, combined, link_preview=False)
                     return
